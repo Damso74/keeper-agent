@@ -177,8 +177,37 @@ describe("boucle d'exécution", () => {
     });
 
     expect(report.execution?.providerVerified).toBe(true);
+    expect(report.verification?.reverted).toBe(true);
     expect(report.outcome).toBe("FAILED");
     expect(report.notes.join(" ")).toContain("Le rapport suit la chaîne");
+  });
+
+  it.each([
+    { chainId: 1 },
+    { chainId: null },
+    { transactionHash: `0x${"a".repeat(64)}` },
+    { transactionHash: null },
+  ])("ne conclut pas à un échec avec un reçu non attribuable (%j)", async (fields) => {
+    const { client } = makeClient([completed]);
+    const report = await run({
+      createClient: () => client,
+      fetchChainEvidence: async () => ({ ...goodEvidence(), receiptStatusOk: false, ...fields }),
+    });
+
+    expect(report.outcome).toBe("EXECUTED_PENDING_VERIFICATION");
+    expect(exitCodeFor(report.outcome)).toBe(2);
+  });
+
+  it("garde un statut RPC absent parmi les preuves manquantes", async () => {
+    const { client } = makeClient([completed]);
+    const report = await run({
+      createClient: () => client,
+      fetchChainEvidence: async () => ({ ...goodEvidence(), receiptStatusOk: null }),
+    });
+
+    expect(report.outcome).toBe("EXECUTED_PENDING_VERIFICATION");
+    expect(report.verification?.missing).toContain("RECEIPT_STATUS_SUCCESS");
+    expect(report.verification?.reverted).toBe(false);
   });
 
   it("ne déclare pas verified si une preuve on-chain est absente", async () => {

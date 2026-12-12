@@ -388,13 +388,9 @@ export async function runAgent(options: RunOptions): Promise<AgentReport> {
       );
     }
 
-    const chainSaysReverted =
-      verification !== null &&
-      verification.checks.some((c) => c.id === "RECEIPT_STATUS_SUCCESS" && c.observed === "failed");
-
     let outcome: AgentReport["outcome"];
     if (verification?.verified === true) outcome = "EXECUTED_VERIFIED";
-    else if (chainSaysReverted) outcome = "FAILED";
+    else if (verification?.reverted) outcome = "FAILED";
     else outcome = "EXECUTED_PENDING_VERIFICATION";
 
     return {

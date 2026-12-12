@@ -50,7 +50,8 @@ export async function fetchChainEvidence(transactionHash: string): Promise<Chain
   const evidence: ChainEvidence = {
     chainId: hexToNumber(chainIdHex),
     transactionHash: typeof receipt?.transactionHash === "string" ? receipt.transactionHash : null,
-    receiptStatusOk: receipt ? receipt.status === "0x1" : null,
+    // Un reçu incomplet ou illisible ne prouve pas un revert.
+    receiptStatusOk: receipt?.status === "0x1" ? true : receipt?.status === "0x0" ? false : null,
     blockNumber: hexToNumber(receipt?.blockNumber),
     gasUsed: hexToDecimal(receipt?.gasUsed),
     sender: typeof tx?.from === "string" ? tx.from : null,
