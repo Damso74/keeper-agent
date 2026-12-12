@@ -165,12 +165,13 @@ type StatusSnapshot = {
 };
 
 function readStatus(json: unknown): StatusSnapshot {
+  const hash = asString(pick(json, ["transactionHash"]));
   const receipts = pick(json, ["receipts"]);
   const first = Array.isArray(receipts) ? (receipts[0] as Record<string, unknown> | undefined) : undefined;
   const verified = first?.verified;
   return {
     providerStatus: asString(pick(json, ["status"])),
-    transactionHash: asString(pick(json, ["transactionHash"])),
+    transactionHash: hash !== null && /^0x[0-9a-f]{64}$/i.test(hash) ? hash : null,
     receiptStatus: asString(first?.receiptStatus),
     gasUsed: typeof first?.gasUsed === "string" ? first.gasUsed : null,
     providerVerified: typeof verified === "boolean" ? verified : null,
@@ -236,15 +237,19 @@ export async function runAgent(options: RunOptions): Promise<AgentReport> {
   const keeperhub = deps.createClient();
   await keeperhub.connect();
   try {
+    const transfer = {
+      chainId: CHAIN_ID,
+      tokenAddress: ADDRESSES.token,
+      toAddress: RECIPIENT,
+      amount: formatUnits(decision.amountRaw),
+      idempotencyKey: key,
+    };
     // La simulation est consultée mais NON bloquante : elle modélise un appel
     // direct depuis l'EOA et produit un faux négatif documenté sur ce flux Safe.
     let simulation: AgentReport["simulation"] = null;
     try {
       const sim = await keeperhub.executeTransfer({
-        chainId: CHAIN_ID,
-        tokenAddress: ADDRESSES.token,
-        toAddress: RECIPIENT,
-        amount: formatUnits(decision.amountRaw),
+        ...transfer,
         idempotencyKey: `${key}-sim`,
         simulate: true,
       });
@@ -254,30 +259,33 @@ export async function runAgent(options: RunOptions): Promise<AgentReport> {
         wouldRevert: typeof wouldRevert === "boolean" ? wouldRevert : null,
         note: "Signal non bloquant : le simulateur modélise l'EOA en direct, pas le chemin Safe.",
       };
-    } catch (error) {
+    } catch {
       simulation = {
         ran: true,
         wouldRevert: null,
-        note: `Simulation indisponible (${String(error).slice(0, 120)}) — non bloquant.`,
+        note: "Simulation indisponible — non bloquant.",
       };
     }
 
     // Appel unique. Aucun retry automatique : la clé d'idempotence protège de
     // l'effet double, mais réémettre reste une décision humaine.
-    const executed = await keeperhub.executeTransfer({
-      chainId: CHAIN_ID,
-      tokenAddress: ADDRESSES.token,
-      toAddress: RECIPIENT,
-      amount: formatUnits(decision.amountRaw),
-      idempotencyKey: key,
-    });
-    const executeCalls = 1;
-
-    const executionId = asString(pick(executed.json, ["executionId"]));
-    if (executionId === null) {
+    let executed: ToolResult | null = null;
+    let executeCalls = 0;
+    try {
+      executeCalls += 1;
+      executed = await keeperhub.executeTransfer(transfer);
+    } catch {
+      // Une coupure peut survenir après la prise en charge du transfert.
       notes.push(
-        "Aucun executionId renvoyé : impossible de réconcilier. Aucune réémission automatique.",
+        "Réponse de diffusion indisponible. Réconcilier avec la clé d'idempotence. Aucune réémission.",
       );
+    }
+
+    const executionId = asString(pick(executed?.json, ["executionId"]));
+    if (executed === null || !executionId?.trim()) {
+      if (executed !== null) {
+        notes.push("Aucun executionId renvoyé. Aucune réémission automatique.");
+      }
       return {
         ...base,
         simulation,
@@ -295,25 +303,31 @@ export async function runAgent(options: RunOptions): Promise<AgentReport> {
           timedOut: false,
         },
         verification: null,
-        outcome: "FAILED",
+        outcome: executed === null ? "EXECUTED_PENDING_VERIFICATION" : "FAILED",
       };
     }
 
     // 4. ATTENDRE — on interroge le statut, on ne réémet jamais l'exécution.
     const deadline = deps.nowMs() + deps.pollTimeoutMs;
-    let snapshot: StatusSnapshot = {
-      providerStatus: null,
-      transactionHash: null,
-      receiptStatus: null,
-      gasUsed: null,
-      providerVerified: null,
-    };
+    let snapshot = readStatus(executed.json);
     let pollAttempts = 0;
     let timedOut = false;
 
     for (;;) {
-      const status = await keeperhub.executionStatus(executionId);
       pollAttempts += 1;
+      let status: ToolResult;
+      try {
+        status = await keeperhub.executionStatus(executionId);
+      } catch {
+        // Si un hash a déjà été annoncé, la preuve RPC reste consultable.
+        notes.push("Lecture du statut interrompue. Aucune réémission.");
+        break;
+      }
+      const reportedId = pick(status.json, ["executionId"]);
+      if (reportedId !== null && reportedId !== executionId) {
+        notes.push("Statut ignoré car l'identifiant reçu ne correspond pas à l'exécution.");
+        break;
+      }
       const next = readStatus(status.json);
       snapshot = {
         ...next,
@@ -359,10 +373,8 @@ export async function runAgent(options: RunOptions): Promise<AgentReport> {
           amountRaw: decision.amountRaw,
           expectedTransactionHash: snapshot.transactionHash,
         });
-      } catch (error) {
-        notes.push(
-          `Preuve on-chain illisible (${String(error).slice(0, 120)}) : succès non déclaré.`,
-        );
+      } catch {
+        notes.push("Preuve on-chain illisible. Succès non déclaré.");
       }
     } else {
       notes.push("Aucun hash de transaction : rien à vérifier sur la chaîne.");
@@ -388,13 +400,9 @@ export async function runAgent(options: RunOptions): Promise<AgentReport> {
       );
     }
 
-    const chainSaysReverted =
-      verification !== null &&
-      verification.checks.some((c) => c.id === "RECEIPT_STATUS_SUCCESS" && c.observed === "failed");
-
     let outcome: AgentReport["outcome"];
     if (verification?.verified === true) outcome = "EXECUTED_VERIFIED";
-    else if (chainSaysReverted) outcome = "FAILED";
+    else if (verification?.reverted) outcome = "FAILED";
     else outcome = "EXECUTED_PENDING_VERIFICATION";
 
     return {
@@ -420,6 +428,11 @@ export async function runAgent(options: RunOptions): Promise<AgentReport> {
       outcome,
     };
   } finally {
-    await keeperhub.close();
+    try {
+      await keeperhub.close();
+    } catch {
+      // Le rapport partage ce tableau, y compris lors d'un retour anticipé.
+      notes.push("Erreur de fermeture du client KeeperHub.");
+    }
   }
 }
