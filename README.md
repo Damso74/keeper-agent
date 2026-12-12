@@ -40,7 +40,9 @@ executes at most once, and verifies the exact on-chain outcome.
    re-firing after a timeout stays a human decision.
 
 4. **Wait.** `get_direct_execution_status` is polled until a terminal status or a
-   deadline. `queued`, `pending`, `running` and `unconfirmed` are all treated as
+   deadline. If polling fails or returns a different execution ID, the agent stops
+   polling and checks the last valid transaction hash it received for this execution.
+   `queued`, `pending`, `running` and `unconfirmed` are all treated as
    non-terminal — `unconfirmed` in particular means the transaction was broadcast but its
    receipt is not yet readable, which is not a failure. The wait never re-sends
    non-simulated `execute_transfer`: the report carries `executeCalls`, and it is always `1`.
@@ -55,9 +57,10 @@ executes at most once, and verifies the exact on-chain outcome.
 
    The provider's own `receipts[0].verified` is recorded as `providerVerified` for
    comparison and **never** decides the outcome. If the two disagree, the report follows
-   the chain and says so. Anything short of full verification is
-   `EXECUTED_PENDING_VERIFICATION`; only a receipt the chain shows as reverted is `FAILED`.
-   An absent proof is never turned into either a success or a failure.
+   the chain and says so. A receipt proves failure only when its status is `0x0` and
+   both the chain ID and transaction hash match. If the evidence establishes neither
+   success nor failure, the outcome is `EXECUTED_PENDING_VERIFICATION`. This includes
+   a missing or unreadable receipt status.
 
 ## Audit trail
 
@@ -177,13 +180,17 @@ be read as success:
 | Code | Meaning |
 | --- | --- |
 | `0` | verified on-chain, or no action taken, or dry run |
-| `1` | failure established — the chain shows a reverted receipt, or no execution id came back |
-| `2` | **indeterminate** — broadcast, but not yet verified. Poll again; do not re-send |
+| `1` | the matching transaction reverted, the provider returned a response without a usable execution ID, or the CLI failed before broadcast |
+| `2` | **indeterminate** — the transfer may have been broadcast. Reconcile before taking any further action |
+
+If the connection drops during broadcast, keep the report's `idempotencyKey` for
+reconciliation. When an execution ID is available, use the read-only audit command
+above. Never re-send a transfer to find out what happened.
 
 ## Tests
 
 ```bash
-npm test          # 91 tests, no network
+npm test          # no network
 npm run typecheck
 ```
 
