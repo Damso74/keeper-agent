@@ -309,10 +309,9 @@ export function reconcile(
     id: "POLICY_ALLOWANCE_CONSUMED",
     kind: "authoritative",
     status:
-      chain.allowanceConsumedRaw === null
+      chain.allowanceConsumedRaw === null || chain.transferValueRaw === null
         ? "MISSING"
-        : chain.transferValueRaw !== null &&
-            BigInt(chain.allowanceConsumedRaw) === BigInt(chain.transferValueRaw)
+        : sameInteger(chain.allowanceConsumedRaw, chain.transferValueRaw)
           ? "MATCH"
           : "MISMATCH",
     audit: null,
