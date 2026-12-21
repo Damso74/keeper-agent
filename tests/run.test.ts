@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ADDRESSES, CHAIN_ID, RECIPIENT } from "../src/config";
 import type { ChainObservation } from "../src/chain";
@@ -71,12 +71,14 @@ function makeClient(statuses: unknown[], executeBody: unknown = { executionId: "
     executeTransfer: async (input) => {
       calls.push({ kind: input.simulate ? "simulate" : "execute" });
       const json = input.simulate ? { wouldRevert: false } : executeBody;
+      if (json instanceof Error) throw json;
       return { raw: null, text: JSON.stringify(json), json };
     },
     executionStatus: async () => {
       calls.push({ kind: "status" });
       const json = statuses[Math.min(statusIndex, statuses.length - 1)];
       statusIndex += 1;
+      if (json instanceof Error) throw json;
       return { raw: null, text: JSON.stringify(json), json };
     },
   };
@@ -177,8 +179,37 @@ describe("boucle d'exécution", () => {
     });
 
     expect(report.execution?.providerVerified).toBe(true);
+    expect(report.verification?.reverted).toBe(true);
     expect(report.outcome).toBe("FAILED");
     expect(report.notes.join(" ")).toContain("Le rapport suit la chaîne");
+  });
+
+  it.each([
+    { chainId: 1 },
+    { chainId: null },
+    { transactionHash: `0x${"a".repeat(64)}` },
+    { transactionHash: null },
+  ])("ne conclut pas à un échec avec un reçu non attribuable (%j)", async (fields) => {
+    const { client } = makeClient([completed]);
+    const report = await run({
+      createClient: () => client,
+      fetchChainEvidence: async () => ({ ...goodEvidence(), receiptStatusOk: false, ...fields }),
+    });
+
+    expect(report.outcome).toBe("EXECUTED_PENDING_VERIFICATION");
+    expect(exitCodeFor(report.outcome)).toBe(2);
+  });
+
+  it("garde un statut RPC absent parmi les preuves manquantes", async () => {
+    const { client } = makeClient([completed]);
+    const report = await run({
+      createClient: () => client,
+      fetchChainEvidence: async () => ({ ...goodEvidence(), receiptStatusOk: null }),
+    });
+
+    expect(report.outcome).toBe("EXECUTED_PENDING_VERIFICATION");
+    expect(report.verification?.missing).toContain("RECEIPT_STATUS_SUCCESS");
+    expect(report.verification?.reverted).toBe(false);
   });
 
   it("ne déclare pas verified si une preuve on-chain est absente", async () => {
@@ -194,8 +225,104 @@ describe("boucle d'exécution", () => {
     expect(report.verification?.missing).toContain("MODULE_EXECUTION_SUCCESS");
   });
 
-  it("échoue proprement sans executionId, sans réémettre", async () => {
-    const { client, calls } = makeClient([completed], { ok: true });
+  it("garde une issue indéterminée si la réponse à la diffusion est perdue", async () => {
+    const { client, calls } = makeClient([], new Error("transport interrompu"));
+    const close = vi.spyOn(client, "close");
+    const report = await run({ createClient: () => client });
+
+    expect(report.outcome).toBe("EXECUTED_PENDING_VERIFICATION");
+    expect(exitCodeFor(report.outcome)).toBe(2);
+    expect(report.execution).toMatchObject({
+      attempted: true,
+      executeCalls: 1,
+      executionId: null,
+      pollAttempts: 0,
+    });
+    expect(report.notes.join(" ")).toContain("Aucune réémission");
+    expect(calls.map((call) => call.kind)).toEqual(["simulate", "execute"]);
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("conserve l'identifiant si la première lecture du statut échoue", async () => {
+    const { client, calls } = makeClient([new Error("statut indisponible")]);
+    const report = await run({ createClient: () => client });
+
+    expect(report.outcome).toBe("EXECUTED_PENDING_VERIFICATION");
+    expect(report.execution).toMatchObject({
+      executionId: "exec_1",
+      pollAttempts: 1,
+      timedOut: false,
+      transactionHash: null,
+    });
+    expect(calls.map((call) => call.kind)).toEqual(["simulate", "execute", "status"]);
+  });
+
+  it.each([
+    { source: "diffusion", executeBody: { executionId: "exec_1", transactionHash: TX }, statuses: [] },
+    {
+      source: "statut",
+      executeBody: { executionId: "exec_1" },
+      statuses: [{ status: "unconfirmed", transactionHash: TX }],
+    },
+  ])("vérifie le hash avant la coupure (source = $source)", async ({ executeBody, statuses }) => {
+    const { client, calls } = makeClient([...statuses, new Error("déconnexion")], executeBody);
+    const fetchChainEvidence = vi.fn(async () => goodEvidence());
+    const report = await run({ createClient: () => client, fetchChainEvidence });
+
+    expect(report.outcome).toBe("EXECUTED_VERIFIED");
+    expect(report.execution?.pollAttempts).toBe(statuses.length + 1);
+    expect(fetchChainEvidence).toHaveBeenCalledWith(TX);
+    expect(calls.filter((call) => call.kind === "execute")).toHaveLength(1);
+  });
+
+  it("ignore le hash d'une autre exécution lors du suivi", async () => {
+    const { client } = makeClient([{ ...completed, executionId: "exec_2" }]);
+    const fetchChainEvidence = vi.fn(async () => goodEvidence());
+    const report = await run({ createClient: () => client, fetchChainEvidence });
+
+    expect(report.outcome).toBe("EXECUTED_PENDING_VERIFICATION");
+    expect(report.execution?.transactionHash).toBeNull();
+    expect(fetchChainEvidence).not.toHaveBeenCalled();
+  });
+
+  it("un hash illisible ne remplace pas celui de la diffusion", async () => {
+    const { client } = makeClient(
+      [{ ...completed, executionId: "exec_1", transactionHash: "invalide" }],
+      { executionId: "exec_1", transactionHash: TX },
+    );
+    const fetchChainEvidence = vi.fn(async () => goodEvidence());
+    const report = await run({ createClient: () => client, fetchChainEvidence });
+
+    expect(fetchChainEvidence).toHaveBeenCalledWith(TX);
+    expect(report.execution?.transactionHash).toBe(TX);
+  });
+
+  it("une erreur de fermeture ne masque pas le verdict de la chaîne", async () => {
+    const { client } = makeClient([completed]);
+    vi.spyOn(client, "close").mockRejectedValue(new Error("fermeture impossible"));
+    const report = await run({ createClient: () => client });
+
+    expect(report.outcome).toBe("EXECUTED_VERIFIED");
+    expect(report.notes.join(" ")).toContain("fermeture");
+  });
+
+  it("n'inclut pas les messages d'erreur bruts des services dans le rapport", async () => {
+    const { client } = makeClient([completed]);
+    vi.spyOn(client, "executeTransfer").mockRejectedValueOnce(new Error(SECRET));
+    const report = await run({
+      createClient: () => client,
+      fetchChainEvidence: async () => {
+        throw new Error(SECRET);
+      },
+    });
+
+    expect(report.outcome).toBe("EXECUTED_PENDING_VERIFICATION");
+    expect(report.simulation?.wouldRevert).toBeNull();
+    expect(JSON.stringify(report)).not.toContain(SECRET);
+  });
+
+  it.each([undefined, "", "   "])("rejette une réponse sans identifiant utilisable (%j)", async (executionId) => {
+    const { client, calls } = makeClient([completed], { ok: true, executionId });
 
     const report = await run({ createClient: () => client });
 

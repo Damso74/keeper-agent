@@ -22,6 +22,8 @@ export type VerificationCheck = {
 
 export type Verification = {
   verified: boolean;
+  /** Revert prouvé pour le hash annoncé sur la chaîne attendue. */
+  reverted: boolean;
   checks: VerificationCheck[];
   /** Contrôles qui divergent de l'attendu. */
   failed: string[];
@@ -53,6 +55,8 @@ function check(
 export function verifyExecution(input: VerificationInput): Verification {
   const { evidence, expected, amountRaw, expectedTransactionHash } = input;
   const amount = amountRaw.toString();
+  const chainMatches = evidence.chainId === expected.chainId;
+  const hashMatches = eq(evidence.transactionHash, expectedTransactionHash);
   const checks: VerificationCheck[] = [];
 
   checks.push(
@@ -69,7 +73,7 @@ export function verifyExecution(input: VerificationInput): Verification {
       "CHAIN_ID",
       evidence.chainId === null ? null : String(evidence.chainId),
       String(expected.chainId),
-      evidence.chainId === expected.chainId,
+      chainMatches,
     ),
   );
 
@@ -80,7 +84,7 @@ export function verifyExecution(input: VerificationInput): Verification {
       "TRANSACTION_HASH",
       evidence.transactionHash,
       expectedTransactionHash,
-      eq(evidence.transactionHash, expectedTransactionHash),
+      hashMatches,
     ),
   );
 
@@ -183,6 +187,7 @@ export function verifyExecution(input: VerificationInput): Verification {
     // Exigence stricte : chaque contrôle doit passer. Une absence n'est jamais
     // convertie en succès.
     verified: checks.every((c) => c.ok),
+    reverted: evidence.receiptStatusOk === false && chainMatches && hashMatches,
     checks,
     failed,
     missing,

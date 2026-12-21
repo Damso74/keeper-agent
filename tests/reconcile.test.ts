@@ -317,6 +317,25 @@ describe("faux négatif de simulation", () => {
 });
 
 describe("invariants", () => {
+  it("une allocation connue sans montant transféré ne prouve aucune divergence", () => {
+    const result = run(directStatus(), chainEvidence({ transferValueRaw: null }));
+
+    expect(result.verdict).toBe("EVIDENCE_MISSING");
+    expect(result.missing).toContain("POLICY_ALLOWANCE_CONSUMED");
+    expect(result.mismatches).toEqual([]);
+  });
+
+  it.each([
+    { transferValueRaw: "illisible" },
+    { allowanceConsumedRaw: "illisible" },
+    { allowanceConsumedRaw: "99999" },
+  ])("signale un montant incohérent sans interrompre l'audit (%j)", (fields) => {
+    const result = run(directStatus(), chainEvidence(fields));
+
+    expect(result.verdict).toBe("MISMATCH");
+    expect(result.mismatches).toContain("POLICY_ALLOWANCE_CONSUMED");
+  });
+
   it("une divergence prime toujours sur une absence", () => {
     const result = run(
       directStatus({ receipts: [] }),

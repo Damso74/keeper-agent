@@ -13,7 +13,7 @@
     "audit": "tsx src/auditCmd.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.30.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "viem": "^2.55.10"
   },
   "devDependencies": {
